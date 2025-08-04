@@ -3,6 +3,81 @@ use std::fs;
 use std::path::Path;
 use tera::{Context, Tera};
 
+#[derive(Debug)]
+struct TaxonomyLevels {
+    class: Option<String>,
+    family: Option<String>,
+    genus: Option<String>,
+    species: Option<String>,
+}
+
+impl TaxonomyLevels {
+    fn validate(&self) -> Result<(), String> {
+        if self.species.is_some() && self.genus.is_none() {
+            return Err("If species is provided, genus must also be provided.".to_string());
+        }
+        if self.genus.is_some() && self.family.is_none() {
+            return Err("If genus is provided, family must also be provided.".to_string());
+        }
+        if self.family.is_some() && self.class.is_none() {
+            return Err("If family is provided, class must also be provided.".to_string());
+        }
+        if self.class.is_none() {
+            return Err("At least class must be provided.".to_string());
+        }
+        Ok(())
+    }
+
+    fn from_args(args: &Args) -> Result<Self, Box<dyn std::error::Error>> {
+        let taxonomy = if let Some(ref taxonomy_path) = args.taxonomy {
+            Self::from_path(taxonomy_path)?
+        } else {
+            TaxonomyLevels {
+                class: args.class.clone(),
+                family: args.family.clone(),
+                genus: args.genus.clone(),
+                species: args.species.clone(),
+            }
+        };
+
+        if let Err(e) = taxonomy.validate() {
+            return Err(e.into());
+        }
+        Ok(taxonomy)
+    }
+
+    fn from_path(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+
+        if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
+            return Err("Taxonomy path cannot be empty".into());
+        }
+
+        if parts.len() > 4 {
+            eprintln!("Warning: Extra taxonomy levels beyond species are ignored");
+        }
+
+        Ok(TaxonomyLevels {
+            class: parts
+                .get(0)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            family: parts
+                .get(1)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            genus: parts
+                .get(2)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            species: parts
+                .get(3)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        })
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "obtaxfiller")]
 #[command(about = "Generate taxonomy markdown files from class, family, genus, and species")]
@@ -35,36 +110,26 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-
-    // Parse taxonomy from slash-delimited format if provided
-    let (class, family, genus, species) = if let Some(ref taxonomy_path) = args.taxonomy {
-        parse_taxonomy_path(taxonomy_path)?
-    } else {
-        (args.class, args.family, args.genus, args.species)
-    };
-
-    // Validate arguments: hierarchical taxonomy requirements
-    if species.is_some() && genus.is_none() {
-        eprintln!("Error: If species is provided, genus must also be provided.");
-        std::process::exit(1);
-    }
-    if genus.is_some() && family.is_none() {
-        eprintln!("Error: If genus is provided, family must also be provided.");
-        std::process::exit(1);
-    }
-    if family.is_some() && class.is_none() {
-        eprintln!("Error: If family is provided, class must also be provided.");
-        std::process::exit(1);
-    }
-    if class.is_none() {
-        eprintln!("Error: At least class must be provided.");
-        std::process::exit(1);
-    }
+    let taxonomy = TaxonomyLevels::from_args(&args)?;
 
     // Create output directory if it doesn't exist
     fs::create_dir_all(&args.output)?;
 
-    // Initialize Tera templating engine
+    // Initialize templates
+    let tera = initialize_templates()?;
+
+    // Generate files based on taxonomy levels
+    generate_taxonomy_files(&tera, &taxonomy, &args.output)?;
+
+    println!(
+        "All taxonomy files generated successfully in '{}'",
+        args.output
+    );
+
+    Ok(())
+}
+
+fn initialize_templates() -> Result<Tera, Box<dyn std::error::Error>> {
     let mut tera = Tera::new("templates/**/*")?;
 
     // If templates directory doesn't exist, create default templates
@@ -73,74 +138,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tera = Tera::new("templates/**/*")?;
     }
 
-    // Create context with the taxonomy data
+    Ok(tera)
+}
+
+fn generate_taxonomy_files(
+    tera: &Tera,
+    taxonomy: &TaxonomyLevels,
+    output_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::new();
 
     // Always generate class file (since class is required)
-    let class_name = class.as_ref().unwrap();
-    context.insert("class", class_name);
+    if let Some(ref class_name) = taxonomy.class {
+        context.insert("class", class_name);
 
-    generate_file(
-        &tera,
-        &context,
-        "class.md",
-        &format!("{}/{}_class.md", args.output, class_name.to_lowercase()),
-    )?;
-    println!("Generated: {}_class.md", class_name.to_lowercase());
+        let output_path = format!("{}/{}_class.md", output_dir, class_name.to_lowercase());
+        generate_file(tera, &context, "class.md", &output_path)?;
+        println!("Generated: {}_class.md", class_name.to_lowercase());
 
-    // Generate family file if family is provided
-    if let Some(ref family_name) = family {
-        context.insert("family", family_name as &str);
+        // Generate family file if family is provided
+        if let Some(ref family_name) = taxonomy.family {
+            context.insert("family", family_name);
 
-        generate_file(
-            &tera,
-            &context,
-            "family.md",
-            &format!("{}/{}_family.md", args.output, family_name.to_lowercase()),
-        )?;
-        println!("Generated: {}_family.md", family_name.to_lowercase());
+            let output_path = format!("{}/{}_family.md", output_dir, family_name.to_lowercase());
+            generate_file(tera, &context, "family.md", &output_path)?;
+            println!("Generated: {}_family.md", family_name.to_lowercase());
 
-        // Generate genus file if genus is provided
-        if let Some(ref genus_name) = genus {
-            context.insert("genus", genus_name as &str);
+            // Generate genus file if genus is provided
+            if let Some(ref genus_name) = taxonomy.genus {
+                context.insert("genus", genus_name);
 
-            generate_file(
-                &tera,
-                &context,
-                "genus.md",
-                &format!("{}/{}_genus.md", args.output, genus_name.to_lowercase()),
-            )?;
-            println!("Generated: {}_genus.md", genus_name.to_lowercase());
+                let output_path = format!("{}/{}_genus.md", output_dir, genus_name.to_lowercase());
+                generate_file(tera, &context, "genus.md", &output_path)?;
+                println!("Generated: {}_genus.md", genus_name.to_lowercase());
 
-            // Generate species file if species is provided
-            if let Some(ref species_name) = species {
-                context.insert("species", species_name as &str);
-                context.insert("full_name", &format!("{} {}", genus_name, species_name));
+                // Generate species file if species is provided
+                if let Some(ref species_name) = taxonomy.species {
+                    context.insert("species", species_name);
+                    let full_name = format!("{} {}", genus_name, species_name);
+                    context.insert("full_name", &full_name);
 
-                generate_file(
-                    &tera,
-                    &context,
-                    "species.md",
-                    &format!(
+                    let output_path = format!(
                         "{}/{}_{}_species.md",
-                        args.output,
+                        output_dir,
                         genus_name.to_lowercase(),
                         species_name.to_lowercase()
-                    ),
-                )?;
-                println!(
-                    "Generated: {}_{}_species.md",
-                    genus_name.to_lowercase(),
-                    species_name.to_lowercase()
-                );
+                    );
+                    generate_file(tera, &context, "species.md", &output_path)?;
+                    println!(
+                        "Generated: {}_{}_species.md",
+                        genus_name.to_lowercase(),
+                        species_name.to_lowercase()
+                    );
+                }
             }
         }
     }
-
-    println!(
-        "All taxonomy files generated successfully in '{}'",
-        args.output
-    );
 
     Ok(())
 }
@@ -154,54 +207,6 @@ fn generate_file(
     let content = tera.render(template_name, context)?;
     fs::write(output_path, content)?;
     Ok(())
-}
-
-fn parse_taxonomy_path(
-    path: &str,
-) -> Result<
-    (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-
-    if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
-        return Err("Taxonomy path cannot be empty".into());
-    }
-
-    let class = if parts.len() >= 1 && !parts[0].is_empty() {
-        Some(parts[0].to_string())
-    } else {
-        None
-    };
-
-    let family = if parts.len() >= 2 && !parts[1].is_empty() {
-        Some(parts[1].to_string())
-    } else {
-        None
-    };
-
-    let genus = if parts.len() >= 3 && !parts[2].is_empty() {
-        Some(parts[2].to_string())
-    } else {
-        None
-    };
-
-    let species = if parts.len() >= 4 && !parts[3].is_empty() {
-        Some(parts[3].to_string())
-    } else {
-        None
-    };
-
-    if parts.len() > 4 {
-        eprintln!("Warning: Extra taxonomy levels beyond species are ignored");
-    }
-
-    Ok((class, family, genus, species))
 }
 
 fn create_default_templates() -> Result<(), Box<dyn std::error::Error>> {
