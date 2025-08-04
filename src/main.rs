@@ -249,64 +249,116 @@ fn generate_taxonomy_files(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::new();
 
-    // Always generate class file (since class is required)
-    if let Some(ref class_name) = taxonomy.class {
-        context.insert("class", class_name);
-        if let Some(ref class_jp) = taxonomy.class_jp {
-            context.insert("class_jp", class_jp);
-        }
+    // Generate class file (required)
+    generate_class_file(tera, taxonomy, &mut context, output_dir)?;
 
-        let output_path = format!("{}/{}_class.md", output_dir, class_name.to_lowercase());
-        generate_file(tera, &context, "class.md", &output_path)?;
-        println!("Generated: {}_class.md", class_name.to_lowercase());
+    // Generate family file if available
+    if taxonomy.family.is_some() {
+        generate_family_file(tera, taxonomy, &mut context, output_dir)?;
 
-        // Generate family file if family is provided
-        if let Some(ref family_name) = taxonomy.family {
-            context.insert("family", family_name);
-            if let Some(ref family_jp) = taxonomy.family_jp {
-                context.insert("family_jp", family_jp);
-            }
+        // Generate genus file if available
+        if taxonomy.genus.is_some() {
+            generate_genus_file(tera, taxonomy, &mut context, output_dir)?;
 
-            let output_path = format!("{}/{}_family.md", output_dir, family_name.to_lowercase());
-            generate_file(tera, &context, "family.md", &output_path)?;
-            println!("Generated: {}_family.md", family_name.to_lowercase());
-
-            // Generate genus file if genus is provided
-            if let Some(ref genus_name) = taxonomy.genus {
-                context.insert("genus", genus_name);
-                if let Some(ref genus_jp) = taxonomy.genus_jp {
-                    context.insert("genus_jp", genus_jp);
-                }
-
-                let output_path = format!("{}/{}_genus.md", output_dir, genus_name.to_lowercase());
-                generate_file(tera, &context, "genus.md", &output_path)?;
-                println!("Generated: {}_genus.md", genus_name.to_lowercase());
-
-                // Generate species file if species is provided
-                if let Some(ref species_name) = taxonomy.species {
-                    context.insert("species", species_name);
-                    if let Some(ref species_jp) = taxonomy.species_jp {
-                        context.insert("species_jp", species_jp);
-                    }
-                    let full_name = format!("{} {}", genus_name, species_name);
-                    context.insert("full_name", &full_name);
-
-                    let output_path = format!(
-                        "{}/{}_{}_species.md",
-                        output_dir,
-                        genus_name.to_lowercase(),
-                        species_name.to_lowercase()
-                    );
-                    generate_file(tera, &context, "species.md", &output_path)?;
-                    println!(
-                        "Generated: {}_{}_species.md",
-                        genus_name.to_lowercase(),
-                        species_name.to_lowercase()
-                    );
-                }
+            // Generate species file if available
+            if taxonomy.species.is_some() {
+                generate_species_file(tera, taxonomy, &mut context, output_dir)?;
             }
         }
     }
+
+    Ok(())
+}
+
+fn generate_class_file(
+    tera: &Tera,
+    taxonomy: &TaxonomyLevels,
+    context: &mut Context,
+    output_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let class_name = taxonomy.class.as_ref().unwrap(); // Safe because validation ensures class exists
+
+    context.insert("class", class_name);
+    if let Some(ref class_jp) = taxonomy.class_jp {
+        context.insert("class_jp", class_jp);
+    }
+
+    let output_path = format!("{}/{}_class.md", output_dir, class_name.to_lowercase());
+    generate_file(tera, context, "class.md", &output_path)?;
+    println!("Generated: {}_class.md", class_name.to_lowercase());
+
+    Ok(())
+}
+
+fn generate_family_file(
+    tera: &Tera,
+    taxonomy: &TaxonomyLevels,
+    context: &mut Context,
+    output_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let family_name = taxonomy.family.as_ref().unwrap();
+
+    context.insert("family", family_name);
+    if let Some(ref family_jp) = taxonomy.family_jp {
+        context.insert("family_jp", family_jp);
+    }
+
+    let output_path = format!("{}/{}_family.md", output_dir, family_name.to_lowercase());
+    generate_file(tera, context, "family.md", &output_path)?;
+    println!("Generated: {}_family.md", family_name.to_lowercase());
+
+    Ok(())
+}
+
+fn generate_genus_file(
+    tera: &Tera,
+    taxonomy: &TaxonomyLevels,
+    context: &mut Context,
+    output_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let genus_name = taxonomy.genus.as_ref().unwrap();
+
+    context.insert("genus", genus_name);
+    if let Some(ref genus_jp) = taxonomy.genus_jp {
+        context.insert("genus_jp", genus_jp);
+    }
+
+    let output_path = format!("{}/{}_genus.md", output_dir, genus_name.to_lowercase());
+    generate_file(tera, context, "genus.md", &output_path)?;
+    println!("Generated: {}_genus.md", genus_name.to_lowercase());
+
+    Ok(())
+}
+
+fn generate_species_file(
+    tera: &Tera,
+    taxonomy: &TaxonomyLevels,
+    context: &mut Context,
+    output_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let genus_name = taxonomy.genus.as_ref().unwrap();
+    let species_name = taxonomy.species.as_ref().unwrap();
+
+    context.insert("species", species_name);
+    if let Some(ref species_jp) = taxonomy.species_jp {
+        context.insert("species_jp", species_jp);
+    }
+
+    let full_name = format!("{} {}", genus_name, species_name);
+    context.insert("full_name", &full_name);
+
+    let output_path = format!(
+        "{}/{}_{}_species.md",
+        output_dir,
+        genus_name.to_lowercase(),
+        species_name.to_lowercase()
+    );
+    generate_file(tera, context, "species.md", &output_path)?;
+    println!(
+        "Generated: {}_{}_species.md",
+        genus_name.to_lowercase(),
+        species_name.to_lowercase()
+    );
 
     Ok(())
 }
