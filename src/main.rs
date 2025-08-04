@@ -9,6 +9,11 @@ struct TaxonomyLevels {
     family: Option<String>,
     genus: Option<String>,
     species: Option<String>,
+    // Japanese names for display in templates
+    class_jp: Option<String>,
+    family_jp: Option<String>,
+    genus_jp: Option<String>,
+    species_jp: Option<String>,
 }
 
 impl TaxonomyLevels {
@@ -29,7 +34,7 @@ impl TaxonomyLevels {
     }
 
     fn from_args(args: &Args) -> Result<Self, Box<dyn std::error::Error>> {
-        let taxonomy = if let Some(ref taxonomy_path) = args.taxonomy {
+        let mut taxonomy = if let Some(ref taxonomy_path) = args.taxonomy {
             Self::from_path(taxonomy_path)?
         } else {
             TaxonomyLevels {
@@ -37,8 +42,21 @@ impl TaxonomyLevels {
                 family: args.family.clone(),
                 genus: args.genus.clone(),
                 species: args.species.clone(),
+                class_jp: None,
+                family_jp: None,
+                genus_jp: None,
+                species_jp: None,
             }
         };
+
+        // Parse Japanese names if provided
+        if let Some(ref japanese_text) = args.japanese {
+            let japanese_parts = Self::parse_japanese(japanese_text)?;
+            taxonomy.class_jp = japanese_parts.0;
+            taxonomy.family_jp = japanese_parts.1;
+            taxonomy.genus_jp = japanese_parts.2;
+            taxonomy.species_jp = japanese_parts.3;
+        }
 
         if let Err(e) = taxonomy.validate() {
             return Err(e.into());
@@ -74,7 +92,85 @@ impl TaxonomyLevels {
                 .get(3)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string()),
+            class_jp: None,
+            family_jp: None,
+            genus_jp: None,
+            species_jp: None,
         })
+    }
+
+    fn parse_japanese(
+        japanese_text: &str,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        if japanese_text.is_empty() {
+            return Err("Japanese taxonomy string cannot be empty".into());
+        }
+
+        // Find positions of the delimiter characters
+        let moku_pos = japanese_text.find('目'); // order/class
+        let ka_pos = japanese_text.find('科'); // family
+        let zoku_pos = japanese_text.find('属'); // genus
+
+        // Extract class (everything before 目)
+        let class_jp = if let Some(pos) = moku_pos {
+            if pos > 0 {
+                Some(japanese_text[..pos].to_string())
+            } else {
+                None
+            }
+        } else {
+            // If no 目 found, treat the whole string as class name
+            Some(japanese_text.to_string())
+        };
+
+        // Extract family (between 目 and 科)
+        let family_jp = if let (Some(moku_start), Some(ka_end)) = (moku_pos, ka_pos) {
+            let start = moku_start + '目'.len_utf8();
+            if start < ka_end && ka_end > moku_start {
+                Some(japanese_text[start..ka_end].to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Extract genus (between 科 and 属)
+        let genus_jp = if let (Some(ka_start), Some(zoku_end)) = (ka_pos, zoku_pos) {
+            let start = ka_start + '科'.len_utf8();
+            if start < zoku_end && zoku_end > ka_start {
+                Some(japanese_text[start..zoku_end].to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Species would be after 属, but for now we don't extract it
+        // since the Japanese format you provided doesn't include species
+        let species_jp = None;
+
+        println!("Parsed Japanese taxonomy:");
+        if let Some(ref c) = class_jp {
+            println!("  Class (目): {}", c);
+        }
+        if let Some(ref f) = family_jp {
+            println!("  Family (科): {}", f);
+        }
+        if let Some(ref g) = genus_jp {
+            println!("  Genus (属): {}", g);
+        }
+
+        Ok((class_jp, family_jp, genus_jp, species_jp))
     }
 }
 
@@ -86,6 +182,11 @@ struct Args {
     /// If provided, this takes precedence over individual arguments
     #[arg(short, long)]
     taxonomy: Option<String>,
+
+    /// Japanese taxonomy string in format: バラ目バラ科スモモ属 (using 目, 科, 属 as delimiters)
+    /// If provided, this takes precedence over other arguments
+    #[arg(short, long)]
+    japanese: Option<String>,
 
     /// Class name (optional if family is not specified)
     #[arg(short, long)]
@@ -151,6 +252,9 @@ fn generate_taxonomy_files(
     // Always generate class file (since class is required)
     if let Some(ref class_name) = taxonomy.class {
         context.insert("class", class_name);
+        if let Some(ref class_jp) = taxonomy.class_jp {
+            context.insert("class_jp", class_jp);
+        }
 
         let output_path = format!("{}/{}_class.md", output_dir, class_name.to_lowercase());
         generate_file(tera, &context, "class.md", &output_path)?;
@@ -159,6 +263,9 @@ fn generate_taxonomy_files(
         // Generate family file if family is provided
         if let Some(ref family_name) = taxonomy.family {
             context.insert("family", family_name);
+            if let Some(ref family_jp) = taxonomy.family_jp {
+                context.insert("family_jp", family_jp);
+            }
 
             let output_path = format!("{}/{}_family.md", output_dir, family_name.to_lowercase());
             generate_file(tera, &context, "family.md", &output_path)?;
@@ -167,6 +274,9 @@ fn generate_taxonomy_files(
             // Generate genus file if genus is provided
             if let Some(ref genus_name) = taxonomy.genus {
                 context.insert("genus", genus_name);
+                if let Some(ref genus_jp) = taxonomy.genus_jp {
+                    context.insert("genus_jp", genus_jp);
+                }
 
                 let output_path = format!("{}/{}_genus.md", output_dir, genus_name.to_lowercase());
                 generate_file(tera, &context, "genus.md", &output_path)?;
@@ -175,6 +285,9 @@ fn generate_taxonomy_files(
                 // Generate species file if species is provided
                 if let Some(ref species_name) = taxonomy.species {
                     context.insert("species", species_name);
+                    if let Some(ref species_jp) = taxonomy.species_jp {
+                        context.insert("species_jp", species_jp);
+                    }
                     let full_name = format!("{} {}", genus_name, species_name);
                     context.insert("full_name", &full_name);
 
@@ -213,18 +326,18 @@ fn create_default_templates() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all("templates")?;
 
     // Class template
-    let class_template = r#"# Class: {{ class }}
+    let class_template = r#"# Class: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
 
 ## Overview
-This document contains information about the **{{ class }}** class.
+This document contains information about the **{{ class }}**{% if class_jp %} (**{{ class_jp }}**){% endif %} class.
 
 ## Taxonomy
 - **Kingdom**: [To be filled]
 - **Phylum**: [To be filled]
-- **Class**: {{ class }}
+- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
 
 ## Description
-[Describe the class {{ class }} here]
+[Describe the class {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %} here]
 
 ## Characteristics
 - [Characteristic 1]
@@ -233,7 +346,7 @@ This document contains information about the **{{ class }}** class.
 
 ## Notable Families
 {% if family -%}
-- {{ family }}
+- {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
 {% endif -%}
 - [Other families in the class]
 
@@ -243,20 +356,20 @@ This document contains information about the **{{ class }}** class.
 "#;
 
     // Family template
-    let family_template = r#"# Family: {{ family }}
+    let family_template = r#"# Family: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
 
 ## Overview
-This document contains information about the **{{ family }}** family.
+This document contains information about the **{{ family }}**{% if family_jp %} (**{{ family_jp }}**){% endif %} family.
 
 ## Taxonomy
 - **Kingdom**: [To be filled]
 - **Phylum**: [To be filled]
-- **Class**: {{ class }}
+- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
 - **Order**: [To be filled]
-- **Family**: {{ family }}
+- **Family**: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
 
 ## Description
-[Describe the family {{ family }} here]
+[Describe the family {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %} here]
 
 ## Characteristics
 - [Characteristic 1]
@@ -265,7 +378,7 @@ This document contains information about the **{{ family }}** family.
 
 ## Notable Genera
 {% if genus -%}
-- {{ genus }}
+- {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
 {% endif -%}
 - [Other genera in the family]
 
@@ -275,21 +388,21 @@ This document contains information about the **{{ family }}** family.
 "#;
 
     // Genus template
-    let genus_template = r#"# Genus: {{ genus }}
+    let genus_template = r#"# Genus: {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
 
 ## Overview
-This document contains information about the **{{ genus }}** genus within the {{ family }} family.
+This document contains information about the **{{ genus }}**{% if genus_jp %} (**{{ genus_jp }}**){% endif %} genus within the {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %} family.
 
 ## Taxonomy
 - **Kingdom**: [To be filled]
 - **Phylum**: [To be filled]
-- **Class**: {{ class }}
+- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
 - **Order**: [To be filled]
-- **Family**: {{ family }}
-- **Genus**: {{ genus }}
+- **Family**: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
+- **Genus**: {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
 
 ## Description
-[Describe the genus {{ genus }} here]
+[Describe the genus {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %} here]
 
 ## Characteristics
 - [Characteristic 1]
@@ -303,7 +416,7 @@ This document contains information about the **{{ genus }}** genus within the {{
 - [Other species in the genus]
 
 ## Distribution
-[Geographic distribution of {{ genus }}]
+[Geographic distribution of {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}]
 
 ## References
 - [Reference 1]
@@ -314,16 +427,16 @@ This document contains information about the **{{ genus }}** genus within the {{
     let species_template = r#"# Species: {{ full_name }}
 
 ## Overview
-This document contains information about **{{ full_name }}** ({{ genus }} {{ species }}).
+This document contains information about **{{ full_name }}** ({{ genus }}{% if genus_jp %} / {{ genus_jp }}{% endif %} {{ species }}{% if species_jp %} / {{ species_jp }}{% endif %}).
 
 ## Taxonomy
 - **Kingdom**: [To be filled]
 - **Phylum**: [To be filled]
-- **Class**: {{ class }}
+- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
 - **Order**: [To be filled]
-- **Family**: {{ family }}
-- **Genus**: {{ genus }}
-- **Species**: {{ species }}
+- **Family**: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
+- **Genus**: {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
+- **Species**: {{ species }}{% if species_jp %} ({{ species_jp }}){% endif %}
 
 ## Binomial Name
 *{{ full_name }}*
@@ -337,7 +450,7 @@ This document contains information about **{{ full_name }}** ({{ genus }} {{ spe
 - [Physical trait 3]
 
 ## Habitat
-[Describe the habitat of {{ full_name }}]
+[Describe the habitat of {{ full_name }} here]
 
 ## Behavior
 [Describe behavioral patterns]
