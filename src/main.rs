@@ -3,7 +3,55 @@ use std::fs;
 use std::path::Path;
 use tera::{Context, Tera};
 
+/// Custom error type for the application
 #[derive(Debug)]
+enum TaxonomyError {
+    Validation(String),
+    Parsing(String),
+    IO(std::io::Error),
+    Template(tera::Error),
+}
+
+impl std::fmt::Display for TaxonomyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaxonomyError::Validation(msg) => write!(f, "Validation error: {}", msg),
+            TaxonomyError::Parsing(msg) => write!(f, "Parsing error: {}", msg),
+            TaxonomyError::IO(err) => write!(f, "IO error: {}", err),
+            TaxonomyError::Template(err) => write!(f, "Template error: {}", err),
+        }
+    }
+}
+
+impl std::error::Error for TaxonomyError {}
+
+impl From<std::io::Error> for TaxonomyError {
+    fn from(err: std::io::Error) -> Self {
+        TaxonomyError::IO(err)
+    }
+}
+
+impl From<tera::Error> for TaxonomyError {
+    fn from(err: tera::Error) -> Self {
+        TaxonomyError::Template(err)
+    }
+}
+
+impl From<String> for TaxonomyError {
+    fn from(err: String) -> Self {
+        TaxonomyError::Validation(err)
+    }
+}
+
+impl From<&str> for TaxonomyError {
+    fn from(err: &str) -> Self {
+        TaxonomyError::Parsing(err.to_string())
+    }
+}
+
+type Result<T> = std::result::Result<T, TaxonomyError>;
+
+#[derive(Debug, Clone)]
 struct TaxonomyLevels {
     class: Option<String>,
     family: Option<String>,
@@ -16,55 +64,123 @@ struct TaxonomyLevels {
     species_jp: Option<String>,
 }
 
+/// Japanese taxonomy delimiter characters
+#[derive(Debug, Clone, Copy)]
+enum JapaneseDelimiter {
+    Class,  // 目
+    Family, // 科
+    Genus,  // 属
+}
+
+impl JapaneseDelimiter {
+    fn as_char(&self) -> char {
+        match self {
+            JapaneseDelimiter::Class => '目',
+            JapaneseDelimiter::Family => '科',
+            JapaneseDelimiter::Genus => '属',
+        }
+    }
+
+    fn display_name(&self) -> &'static str {
+        match self {
+            JapaneseDelimiter::Class => "目",
+            JapaneseDelimiter::Family => "科",
+            JapaneseDelimiter::Genus => "属",
+        }
+    }
+}
+
 impl TaxonomyLevels {
-    fn validate(&self) -> Result<(), String> {
-        if self.species.is_some() && self.genus.is_none() {
-            return Err("If species is provided, genus must also be provided.".to_string());
+    /// Creates an empty TaxonomyLevels with no Japanese names
+    fn new() -> Self {
+        Self {
+            class: None,
+            family: None,
+            genus: None,
+            species: None,
+            class_jp: None,
+            family_jp: None,
+            genus_jp: None,
+            species_jp: None,
         }
-        if self.genus.is_some() && self.family.is_none() {
-            return Err("If genus is provided, family must also be provided.".to_string());
+    }
+
+    /// Creates TaxonomyLevels from individual Latin names
+    fn from_latin_names(
+        class: Option<String>,
+        family: Option<String>,
+        genus: Option<String>,
+        species: Option<String>,
+    ) -> Self {
+        Self {
+            class,
+            family,
+            genus,
+            species,
+            ..Self::new()
         }
-        if self.family.is_some() && self.class.is_none() {
-            return Err("If family is provided, class must also be provided.".to_string());
+    }
+
+    /// Adds Japanese names to existing taxonomy
+    fn with_japanese(mut self, japanese_text: &str) -> Result<Self> {
+        let (class_jp, family_jp, genus_jp, species_jp) = Self::parse_japanese(japanese_text)?;
+        self.class_jp = class_jp;
+        self.family_jp = family_jp;
+        self.genus_jp = genus_jp;
+        self.species_jp = species_jp;
+        Ok(self)
+    }
+
+    /// Validates that the taxonomy hierarchy is consistent
+    fn validate(&self) -> Result<()> {
+        let errors = [
+            (
+                self.species.is_some() && self.genus.is_none(),
+                "If species is provided, genus must also be provided",
+            ),
+            (
+                self.genus.is_some() && self.family.is_none(),
+                "If genus is provided, family must also be provided",
+            ),
+            (
+                self.family.is_some() && self.class.is_none(),
+                "If family is provided, class must also be provided",
+            ),
+            (self.class.is_none(), "At least class must be provided"),
+        ];
+
+        for (condition, message) in errors {
+            if condition {
+                return Err(TaxonomyError::Validation(message.to_string()));
+            }
         }
-        if self.class.is_none() {
-            return Err("At least class must be provided.".to_string());
-        }
+
         Ok(())
     }
 
-    fn from_args(args: &Args) -> Result<Self, Box<dyn std::error::Error>> {
+    fn from_args(args: &Args) -> Result<Self> {
+        // Build base taxonomy from path or individual arguments
         let mut taxonomy = if let Some(ref taxonomy_path) = args.taxonomy {
             Self::from_path(taxonomy_path)?
         } else {
-            TaxonomyLevels {
-                class: args.class.clone(),
-                family: args.family.clone(),
-                genus: args.genus.clone(),
-                species: args.species.clone(),
-                class_jp: None,
-                family_jp: None,
-                genus_jp: None,
-                species_jp: None,
-            }
+            Self::from_latin_names(
+                args.class.clone(),
+                args.family.clone(),
+                args.genus.clone(),
+                args.species.clone(),
+            )
         };
 
-        // Parse Japanese names if provided
+        // Add Japanese names if provided
         if let Some(ref japanese_text) = args.japanese {
-            let japanese_parts = Self::parse_japanese(japanese_text)?;
-            taxonomy.class_jp = japanese_parts.0;
-            taxonomy.family_jp = japanese_parts.1;
-            taxonomy.genus_jp = japanese_parts.2;
-            taxonomy.species_jp = japanese_parts.3;
+            taxonomy = taxonomy.with_japanese(japanese_text)?;
         }
 
-        if let Err(e) = taxonomy.validate() {
-            return Err(e.into());
-        }
+        taxonomy.validate()?;
         Ok(taxonomy)
     }
 
-    fn from_path(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    fn from_path(path: &str) -> Result<Self> {
         let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
 
         if parts.is_empty() || (parts.len() == 1 && parts[0].is_empty()) {
@@ -75,102 +191,127 @@ impl TaxonomyLevels {
             eprintln!("Warning: Extra taxonomy levels beyond species are ignored");
         }
 
-        Ok(TaxonomyLevels {
-            class: parts
-                .get(0)
+        let get_part = |index: usize| -> Option<String> {
+            parts
+                .get(index)
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
-            family: parts
-                .get(1)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
-            genus: parts
-                .get(2)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
-            species: parts
-                .get(3)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string()),
-            class_jp: None,
-            family_jp: None,
-            genus_jp: None,
-            species_jp: None,
+                .map(|s| s.to_string())
+        };
+
+        Ok(Self {
+            class: get_part(0),
+            family: get_part(1),
+            genus: get_part(2),
+            species: get_part(3),
+            ..Self::new()
         })
     }
 
     fn parse_japanese(
         japanese_text: &str,
-    ) -> Result<
-        (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
         if japanese_text.is_empty() {
             return Err("Japanese taxonomy string cannot be empty".into());
         }
 
-        // Find positions of the delimiter characters
-        let moku_pos = japanese_text.find('目'); // order/class
-        let ka_pos = japanese_text.find('科'); // family
-        let zoku_pos = japanese_text.find('属'); // genus
+        // Find positions of delimiter characters
+        let moku_pos = japanese_text.find(JapaneseDelimiter::Class.as_char()); // order/class
+        let ka_pos = japanese_text.find(JapaneseDelimiter::Family.as_char()); // family
+        let zoku_pos = japanese_text.find(JapaneseDelimiter::Genus.as_char()); // genus
 
         // Extract class (everything before 目)
-        let class_jp = if let Some(pos) = moku_pos {
-            if pos > 0 {
-                Some(japanese_text[..pos].to_string())
-            } else {
-                None
-            }
-        } else {
-            // If no 目 found, treat the whole string as class name
-            Some(japanese_text.to_string())
-        };
+        let class_jp = Self::extract_japanese_segment(japanese_text, None, moku_pos);
 
         // Extract family (between 目 and 科)
-        let family_jp = if let (Some(moku_start), Some(ka_end)) = (moku_pos, ka_pos) {
-            let start = moku_start + '目'.len_utf8();
-            if start < ka_end && ka_end > moku_start {
-                Some(japanese_text[start..ka_end].to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let family_jp = Self::extract_japanese_segment(japanese_text, moku_pos, ka_pos);
 
         // Extract genus (between 科 and 属)
-        let genus_jp = if let (Some(ka_start), Some(zoku_end)) = (ka_pos, zoku_pos) {
-            let start = ka_start + '科'.len_utf8();
-            if start < zoku_end && zoku_end > ka_start {
-                Some(japanese_text[start..zoku_end].to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let genus_jp = Self::extract_japanese_segment(japanese_text, ka_pos, zoku_pos);
 
-        // Species would be after 属, but for now we don't extract it
-        // since the Japanese format you provided doesn't include species
+        // Species parsing could be added here in the future
         let species_jp = None;
 
-        println!("Parsed Japanese taxonomy:");
-        if let Some(ref c) = class_jp {
-            println!("  Class (目): {}", c);
-        }
-        if let Some(ref f) = family_jp {
-            println!("  Family (科): {}", f);
-        }
-        if let Some(ref g) = genus_jp {
-            println!("  Genus (属): {}", g);
-        }
+        Self::print_parsed_japanese(&class_jp, &family_jp, &genus_jp);
 
         Ok((class_jp, family_jp, genus_jp, species_jp))
+    }
+
+    fn extract_japanese_segment(
+        text: &str,
+        start_delimiter_pos: Option<usize>,
+        end_delimiter_pos: Option<usize>,
+    ) -> Option<String> {
+        match (start_delimiter_pos, end_delimiter_pos) {
+            // Before first delimiter (class)
+            (None, Some(end_pos)) if end_pos > 0 => Some(text[..end_pos].to_string()),
+            // Between two delimiters
+            (Some(start_pos), Some(end_pos)) if end_pos > start_pos => {
+                let start = start_pos + Self::get_delimiter_byte_length(start_pos, text);
+                if start < end_pos {
+                    Some(text[start..end_pos].to_string())
+                } else {
+                    None
+                }
+            }
+            // No delimiters found - treat whole string as class
+            (None, None) => Some(text.to_string()),
+            _ => None,
+        }
+    }
+
+    fn get_delimiter_byte_length(pos: usize, text: &str) -> usize {
+        // Get the character at position to determine its byte length
+        text[pos..].chars().next().unwrap().len_utf8()
+    }
+
+    fn print_parsed_japanese(
+        class_jp: &Option<String>,
+        family_jp: &Option<String>,
+        genus_jp: &Option<String>,
+    ) {
+        println!("Parsed Japanese taxonomy:");
+        if let Some(c) = class_jp {
+            println!("  Class (目): {}", c);
+        }
+        if let Some(f) = family_jp {
+            println!("  Family (科): {}", f);
+        }
+        if let Some(g) = genus_jp {
+            println!("  Genus (属): {}", g);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum TaxonomyLevel {
+    Class,
+    Family,
+    Genus,
+    Species,
+}
+
+impl TaxonomyLevel {
+    fn template_name(&self) -> &'static str {
+        match self {
+            TaxonomyLevel::Class => "class.md",
+            TaxonomyLevel::Family => "family.md",
+            TaxonomyLevel::Genus => "genus.md",
+            TaxonomyLevel::Species => "species.md",
+        }
+    }
+
+    fn file_suffix(&self) -> &'static str {
+        match self {
+            TaxonomyLevel::Class => "_class.md",
+            TaxonomyLevel::Family => "_family.md",
+            TaxonomyLevel::Genus => "_genus.md",
+            TaxonomyLevel::Species => "_species.md",
+        }
     }
 }
 
@@ -209,7 +350,7 @@ struct Args {
     output: String,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<()> {
     let args = Args::parse();
     let taxonomy = TaxonomyLevels::from_args(&args)?;
 
@@ -230,7 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn initialize_templates() -> Result<Tera, Box<dyn std::error::Error>> {
+fn initialize_templates() -> Result<Tera> {
     let mut tera = Tera::new("templates/**/*")?;
 
     // If templates directory doesn't exist, create default templates
@@ -242,289 +383,257 @@ fn initialize_templates() -> Result<Tera, Box<dyn std::error::Error>> {
     Ok(tera)
 }
 
-fn generate_taxonomy_files(
-    tera: &Tera,
-    taxonomy: &TaxonomyLevels,
-    output_dir: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn generate_taxonomy_files(tera: &Tera, taxonomy: &TaxonomyLevels, output_dir: &str) -> Result<()> {
     let mut context = Context::new();
 
-    // Generate class file (required)
-    generate_class_file(tera, taxonomy, &mut context, output_dir)?;
+    // Add all available taxonomy data to context
+    populate_context(&mut context, taxonomy);
 
-    // Generate family file if available
-    if taxonomy.family.is_some() {
-        generate_family_file(tera, taxonomy, &mut context, output_dir)?;
+    // Generate files based on available taxonomy levels
+    let levels_to_generate = [
+        (TaxonomyLevel::Class, taxonomy.class.as_ref()),
+        (TaxonomyLevel::Family, taxonomy.family.as_ref()),
+        (TaxonomyLevel::Genus, taxonomy.genus.as_ref()),
+        (TaxonomyLevel::Species, taxonomy.species.as_ref()),
+    ];
 
-        // Generate genus file if available
-        if taxonomy.genus.is_some() {
-            generate_genus_file(tera, taxonomy, &mut context, output_dir)?;
-
-            // Generate species file if available
-            if taxonomy.species.is_some() {
-                generate_species_file(tera, taxonomy, &mut context, output_dir)?;
-            }
+    for (level, name_opt) in levels_to_generate {
+        if let Some(name) = name_opt {
+            generate_level_file(tera, &context, &level, name, output_dir)?;
         }
     }
 
     Ok(())
 }
 
-fn generate_class_file(
-    tera: &Tera,
-    taxonomy: &TaxonomyLevels,
-    context: &mut Context,
-    output_dir: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let class_name = taxonomy.class.as_ref().unwrap(); // Safe because validation ensures class exists
-
-    context.insert("class", class_name);
-    if let Some(ref class_jp) = taxonomy.class_jp {
-        context.insert("class_jp", class_jp);
+fn populate_context(context: &mut Context, taxonomy: &TaxonomyLevels) {
+    if let Some(class) = &taxonomy.class {
+        context.insert("class", class);
+        if let Some(class_jp) = &taxonomy.class_jp {
+            context.insert("class_jp", class_jp);
+        }
     }
 
-    let output_path = format!("{}/{}_class.md", output_dir, class_name.to_lowercase());
-    generate_file(tera, context, "class.md", &output_path)?;
-    println!("Generated: {}_class.md", class_name.to_lowercase());
-
-    Ok(())
-}
-
-fn generate_family_file(
-    tera: &Tera,
-    taxonomy: &TaxonomyLevels,
-    context: &mut Context,
-    output_dir: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let family_name = taxonomy.family.as_ref().unwrap();
-
-    context.insert("family", family_name);
-    if let Some(ref family_jp) = taxonomy.family_jp {
-        context.insert("family_jp", family_jp);
+    if let Some(family) = &taxonomy.family {
+        context.insert("family", family);
+        if let Some(family_jp) = &taxonomy.family_jp {
+            context.insert("family_jp", family_jp);
+        }
     }
 
-    let output_path = format!("{}/{}_family.md", output_dir, family_name.to_lowercase());
-    generate_file(tera, context, "family.md", &output_path)?;
-    println!("Generated: {}_family.md", family_name.to_lowercase());
-
-    Ok(())
-}
-
-fn generate_genus_file(
-    tera: &Tera,
-    taxonomy: &TaxonomyLevels,
-    context: &mut Context,
-    output_dir: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let genus_name = taxonomy.genus.as_ref().unwrap();
-
-    context.insert("genus", genus_name);
-    if let Some(ref genus_jp) = taxonomy.genus_jp {
-        context.insert("genus_jp", genus_jp);
+    if let Some(genus) = &taxonomy.genus {
+        context.insert("genus", genus);
+        if let Some(genus_jp) = &taxonomy.genus_jp {
+            context.insert("genus_jp", genus_jp);
+        }
     }
 
-    let output_path = format!("{}/{}_genus.md", output_dir, genus_name.to_lowercase());
-    generate_file(tera, context, "genus.md", &output_path)?;
-    println!("Generated: {}_genus.md", genus_name.to_lowercase());
-
-    Ok(())
-}
-
-fn generate_species_file(
-    tera: &Tera,
-    taxonomy: &TaxonomyLevels,
-    context: &mut Context,
-    output_dir: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let genus_name = taxonomy.genus.as_ref().unwrap();
-    let species_name = taxonomy.species.as_ref().unwrap();
-
-    context.insert("species", species_name);
-    if let Some(ref species_jp) = taxonomy.species_jp {
-        context.insert("species_jp", species_jp);
+    if let Some(species) = &taxonomy.species {
+        context.insert("species", species);
+        if let Some(species_jp) = &taxonomy.species_jp {
+            context.insert("species_jp", species_jp);
+        }
+        // Add full binomial name for species
+        if let Some(genus) = &taxonomy.genus {
+            let full_name = format!("{} {}", genus, species);
+            context.insert("full_name", &full_name);
+        }
     }
-
-    let full_name = format!("{} {}", genus_name, species_name);
-    context.insert("full_name", &full_name);
-
-    let output_path = format!(
-        "{}/{}_{}_species.md",
-        output_dir,
-        genus_name.to_lowercase(),
-        species_name.to_lowercase()
-    );
-    generate_file(tera, context, "species.md", &output_path)?;
-    println!(
-        "Generated: {}_{}_species.md",
-        genus_name.to_lowercase(),
-        species_name.to_lowercase()
-    );
-
-    Ok(())
 }
 
-fn generate_file(
+fn generate_level_file(
     tera: &Tera,
     context: &Context,
-    template_name: &str,
-    output_path: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let content = tera.render(template_name, context)?;
-    fs::write(output_path, content)?;
+    level: &TaxonomyLevel,
+    name: &str,
+    output_dir: &str,
+) -> Result<()> {
+    let filename = generate_filename(level, name, output_dir, context);
+    let content = tera.render(level.template_name(), context)?;
+    fs::write(&filename, content)?;
+
+    let display_name = extract_display_name(&filename);
+    println!("Generated: {}", display_name);
     Ok(())
 }
 
-fn create_default_templates() -> Result<(), Box<dyn std::error::Error>> {
+fn generate_filename(
+    level: &TaxonomyLevel,
+    name: &str,
+    output_dir: &str,
+    context: &Context,
+) -> String {
+    match level {
+        TaxonomyLevel::Species => {
+            // For species, use genus_species format
+            if let Some(genus) = context.get("genus") {
+                if let Some(genus_str) = genus.as_str() {
+                    format!(
+                        "{output_dir}/{}_{}_species.md",
+                        genus_str.to_lowercase(),
+                        name.to_lowercase()
+                    )
+                } else {
+                    format!(
+                        "{output_dir}/{}{}",
+                        name.to_lowercase(),
+                        level.file_suffix()
+                    )
+                }
+            } else {
+                format!(
+                    "{output_dir}/{}{}",
+                    name.to_lowercase(),
+                    level.file_suffix()
+                )
+            }
+        }
+        _ => format!(
+            "{output_dir}/{}{}",
+            name.to_lowercase(),
+            level.file_suffix()
+        ),
+    }
+}
+
+fn extract_display_name(filename: &str) -> &str {
+    filename.split('/').last().unwrap_or(filename)
+}
+
+/// Template section structure for reusable template building
+struct TemplateSection {
+    title: &'static str,
+    content: &'static str,
+}
+
+impl TemplateSection {
+    fn new(title: &'static str, content: &'static str) -> Self {
+        Self { title, content }
+    }
+}
+
+/// Template builder for creating consistent markdown templates
+struct TemplateBuilder {
+    title: String,
+    sections: Vec<TemplateSection>,
+}
+
+impl TemplateBuilder {
+    fn new(title: String) -> Self {
+        Self {
+            title,
+            sections: Vec::new(),
+        }
+    }
+
+    fn add_section(mut self, title: &'static str, content: &'static str) -> Self {
+        self.sections.push(TemplateSection::new(title, content));
+        self
+    }
+
+    fn build(self) -> String {
+        let mut template = format!("# {}\n\n", self.title);
+
+        for section in self.sections {
+            template.push_str(&format!("## {}\n{}\n\n", section.title, section.content));
+        }
+
+        template.trim_end().to_string()
+    }
+}
+
+fn create_default_templates() -> Result<()> {
     fs::create_dir_all("templates")?;
 
-    // Class template
-    let class_template = r#"# Class: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
+    let templates = [
+        ("class.md", create_class_template()),
+        ("family.md", create_family_template()),
+        ("genus.md", create_genus_template()),
+        ("species.md", create_species_template()),
+    ];
 
-## Overview
-This document contains information about the **{{ class }}**{% if class_jp %} (**{{ class_jp }}**){% endif %} class.
-
-## Taxonomy
-- **Kingdom**: [To be filled]
-- **Phylum**: [To be filled]
-- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
-
-## Description
-[Describe the class {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %} here]
-
-## Characteristics
-- [Characteristic 1]
-- [Characteristic 2]
-- [Characteristic 3]
-
-## Notable Families
-{% if family -%}
-- {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
-{% endif -%}
-- [Other families in the class]
-
-## References
-- [Reference 1]
-- [Reference 2]
-"#;
-
-    // Family template
-    let family_template = r#"# Family: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
-
-## Overview
-This document contains information about the **{{ family }}**{% if family_jp %} (**{{ family_jp }}**){% endif %} family.
-
-## Taxonomy
-- **Kingdom**: [To be filled]
-- **Phylum**: [To be filled]
-- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
-- **Order**: [To be filled]
-- **Family**: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
-
-## Description
-[Describe the family {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %} here]
-
-## Characteristics
-- [Characteristic 1]
-- [Characteristic 2]
-- [Characteristic 3]
-
-## Notable Genera
-{% if genus -%}
-- {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
-{% endif -%}
-- [Other genera in the family]
-
-## References
-- [Reference 1]
-- [Reference 2]
-"#;
-
-    // Genus template
-    let genus_template = r#"# Genus: {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
-
-## Overview
-This document contains information about the **{{ genus }}**{% if genus_jp %} (**{{ genus_jp }}**){% endif %} genus within the {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %} family.
-
-## Taxonomy
-- **Kingdom**: [To be filled]
-- **Phylum**: [To be filled]
-- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
-- **Order**: [To be filled]
-- **Family**: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
-- **Genus**: {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
-
-## Description
-[Describe the genus {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %} here]
-
-## Characteristics
-- [Characteristic 1]
-- [Characteristic 2]
-- [Characteristic 3]
-
-## Notable Species
-{% if full_name -%}
-- {{ full_name }}
-{% endif -%}
-- [Other species in the genus]
-
-## Distribution
-[Geographic distribution of {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}]
-
-## References
-- [Reference 1]
-- [Reference 2]
-"#;
-
-    // Species template
-    let species_template = r#"# Species: {{ full_name }}
-
-## Overview
-This document contains information about **{{ full_name }}** ({{ genus }}{% if genus_jp %} / {{ genus_jp }}{% endif %} {{ species }}{% if species_jp %} / {{ species_jp }}{% endif %}).
-
-## Taxonomy
-- **Kingdom**: [To be filled]
-- **Phylum**: [To be filled]
-- **Class**: {{ class }}{% if class_jp %} ({{ class_jp }}){% endif %}
-- **Order**: [To be filled]
-- **Family**: {{ family }}{% if family_jp %} ({{ family_jp }}){% endif %}
-- **Genus**: {{ genus }}{% if genus_jp %} ({{ genus_jp }}){% endif %}
-- **Species**: {{ species }}{% if species_jp %} ({{ species_jp }}){% endif %}
-
-## Binomial Name
-*{{ full_name }}*
-
-## Description
-[Describe {{ full_name }} here]
-
-## Physical Characteristics
-- [Physical trait 1]
-- [Physical trait 2]
-- [Physical trait 3]
-
-## Habitat
-[Describe the habitat of {{ full_name }} here]
-
-## Behavior
-[Describe behavioral patterns]
-
-## Distribution
-[Geographic distribution]
-
-## Conservation Status
-[Conservation status if applicable]
-
-## References
-- [Reference 1]
-- [Reference 2]
-"#;
-
-    // Write template files
-    fs::write("templates/class.md", class_template)?;
-    fs::write("templates/family.md", family_template)?;
-    fs::write("templates/genus.md", genus_template)?;
-    fs::write("templates/species.md", species_template)?;
+    for (filename, content) in templates {
+        fs::write(format!("templates/{}", filename), content)?;
+    }
 
     println!("Created default templates in 'templates/' directory");
-
     Ok(())
+}
+
+fn create_class_template() -> String {
+    TemplateBuilder::new("Class: {{{{ class }}}}{{%{{ if class_jp %}}}} ({{{{ class_jp }}}}){{%{{ endif %}}}}".to_string())
+        .add_section("Overview", 
+            "This document contains information about the **{{{{ class }}}}**{{%{{ if class_jp %}}}} (**{{{{ class_jp }}}}**){{%{{ endif %}}}} class.")
+        .add_section("Taxonomy",
+            "- **Kingdom**: [To be filled]\n- **Phylum**: [To be filled]\n- **Class**: {{{{ class }}}}{{%{{ if class_jp %}}}} ({{{{ class_jp }}}}){{%{{ endif %}}}}")
+        .add_section("Description",
+            "[Describe the class {{{{ class }}}}{{%{{ if class_jp %}}}} ({{{{ class_jp }}}}){{%{{ endif %}}}} here]")
+        .add_section("Characteristics",
+            "- [Characteristic 1]\n- [Characteristic 2]\n- [Characteristic 3]")
+        .add_section("Notable Families",
+            "{{%{{ if family -%}}}}\n- {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}}\n{{%{{ endif -%}}}}\n- [Other families in the class]")
+        .add_section("References",
+            "- [Reference 1]\n- [Reference 2]")
+        .build()
+}
+
+fn create_family_template() -> String {
+    TemplateBuilder::new("Family: {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}}".to_string())
+        .add_section("Overview",
+            "This document contains information about the **{{{{ family }}}}**{{%{{ if family_jp %}}}} (**{{{{ family_jp }}}}**){{%{{ endif %}}}} family.")
+        .add_section("Taxonomy",
+            "- **Kingdom**: [To be filled]\n- **Phylum**: [To be filled]\n- **Class**: {{{{ class }}}}{{%{{ if class_jp %}}}} ({{{{ class_jp }}}}){{%{{ endif %}}}}\n- **Order**: [To be filled]\n- **Family**: {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}}")
+        .add_section("Description",
+            "[Describe the family {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}} here]")
+        .add_section("Characteristics",
+            "- [Characteristic 1]\n- [Characteristic 2]\n- [Characteristic 3]")
+        .add_section("Notable Genera",
+            "{{%{{ if genus -%}}}}\n- {{{{ genus }}}}{{%{{ if genus_jp %}}}} ({{{{ genus_jp }}}}){{%{{ endif %}}}}\n{{%{{ endif -%}}}}\n- [Other genera in the family]")
+        .add_section("References",
+            "- [Reference 1]\n- [Reference 2]")
+        .build()
+}
+
+fn create_genus_template() -> String {
+    TemplateBuilder::new("Genus: {{{{ genus }}}}{{%{{ if genus_jp %}}}} ({{{{ genus_jp }}}}){{%{{ endif %}}}}".to_string())
+        .add_section("Overview",
+            "This document contains information about the **{{{{ genus }}}}**{{%{{ if genus_jp %}}}} (**{{{{ genus_jp }}}}**){{%{{ endif %}}}} genus within the {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}} family.")
+        .add_section("Taxonomy",
+            "- **Kingdom**: [To be filled]\n- **Phylum**: [To be filled]\n- **Class**: {{{{ class }}}}{{%{{ if class_jp %}}}} ({{{{ class_jp }}}}){{%{{ endif %}}}}\n- **Order**: [To be filled]\n- **Family**: {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}}\n- **Genus**: {{{{ genus }}}}{{%{{ if genus_jp %}}}} ({{{{ genus_jp }}}}){{%{{ endif %}}}}")
+        .add_section("Description",
+            "[Describe the genus {{{{ genus }}}}{{%{{ if genus_jp %}}}} ({{{{ genus_jp }}}}){{%{{ endif %}}}} here]")
+        .add_section("Characteristics",
+            "- [Characteristic 1]\n- [Characteristic 2]\n- [Characteristic 3]")
+        .add_section("Notable Species",
+            "{{%{{ if full_name -%}}}}\n- {{{{ full_name }}}}\n{{%{{ endif -%}}}}\n- [Other species in the genus]")
+        .add_section("Distribution",
+            "[Geographic distribution of {{{{ genus }}}}{{%{{ if genus_jp %}}}} ({{{{ genus_jp }}}}){{%{{ endif %}}}}]")
+        .add_section("References",
+            "- [Reference 1]\n- [Reference 2]")
+        .build()
+}
+
+fn create_species_template() -> String {
+    TemplateBuilder::new("Species: {{{{ full_name }}}}".to_string())
+        .add_section("Overview",
+            "This document contains information about **{{{{ full_name }}}}** ({{{{ genus }}}}{{%{{ if genus_jp %}}}} / {{{{ genus_jp }}}}{{%{{ endif %}}}} {{{{ species }}}}{{%{{ if species_jp %}}}} / {{{{ species_jp }}}}{{%{{ endif %}}}}).")
+        .add_section("Taxonomy",
+            "- **Kingdom**: [To be filled]\n- **Phylum**: [To be filled]\n- **Class**: {{{{ class }}}}{{%{{ if class_jp %}}}} ({{{{ class_jp }}}}){{%{{ endif %}}}}\n- **Order**: [To be filled]\n- **Family**: {{{{ family }}}}{{%{{ if family_jp %}}}} ({{{{ family_jp }}}}){{%{{ endif %}}}}\n- **Genus**: {{{{ genus }}}}{{%{{ if genus_jp %}}}} ({{{{ genus_jp }}}}){{%{{ endif %}}}}\n- **Species**: {{{{ species }}}}{{%{{ if species_jp %}}}} ({{{{ species_jp }}}}){{%{{ endif %}}}}")
+        .add_section("Binomial Name",
+            "*{{{{ full_name }}}}*")
+        .add_section("Description",
+            "[Describe {{{{ full_name }}}} here]")
+        .add_section("Physical Characteristics",
+            "- [Physical trait 1]\n- [Physical trait 2]\n- [Physical trait 3]")
+        .add_section("Habitat",
+            "[Describe the habitat of {{{{ full_name }}}} here]")
+        .add_section("Behavior",
+            "[Describe behavioral patterns]")
+        .add_section("Distribution",
+            "[Geographic distribution]")
+        .add_section("Conservation Status",
+            "[Conservation status if applicable]")
+        .add_section("References",
+            "- [Reference 1]\n- [Reference 2]")
+        .build()
 }
